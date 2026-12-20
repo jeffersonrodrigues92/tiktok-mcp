@@ -176,9 +176,10 @@ def test_writer_tools(tmp_path, monkeypatch):
         "tiktok_action_receipt",
         "tiktok_draft_status",
         "tiktok_execute_approved",
+        "tiktok_post_private",
     }
     writes = [n for n, t in tools.items() if not t.annotations.readOnlyHint]
-    assert writes == ["tiktok_execute_approved"]
+    assert writes == ["tiktok_execute_approved", "tiktok_post_private"]
 
 
 def test_writer_needs_full_configuration(tmp_path, monkeypatch):
@@ -186,3 +187,169 @@ def test_writer_needs_full_configuration(tmp_path, monkeypatch):
     monkeypatch.delenv("TT_MEDIA")
     with pytest.raises(ToolError, match="writer configuration"):
         build(api, "writer")
+
+
+CAPTION = "Synthetic caption #shorts"
+CREATOR = {
+    "creator_username": "someone",
+    "privacy_level_options": ["PUBLIC_TO_EVERYONE", "MUTUAL_FOLLOW_FRIENDS", "SELF_ONLY"],
+    "comment_disabled": False,
+    "duet_disabled": True,
+    "stitch_disabled": False,
+    "max_video_post_duration_sec": 600,
+}
+
+
+class PostFake(Fake):
+    def __init__(self, creator=CREATOR, **kw):
+        super().__init__(**kw)
+        self.creator = creator
+        self.queries = 0
+
+    def __call__(self, req):
+        if req.url.path == "/v2/post/publish/creator_info/query/":
+            self.queries += 1
+            return httpx.Response(200, json={"data": self.creator, "error": OK})
+        if req.url.path == "/v2/post/publish/video/init/":
+            assert req.headers["Authorization"] == "Bearer secret"
+            self.inits.append(json.loads(req.content))
+            data = {"publish_id": "v_pub_file~v2.1", "upload_url": self.upload_url}
+            return httpx.Response(200, json={"data": data, "error": OK})
+        if req.url.path == "/v2/post/publish/inbox/video/init/":
+            raise AssertionError("a private post never goes to the inbox")
+        return super().__call__(req)
+
+
+def post_world(tmp_path, monkeypatch, fake, caption=CAPTION, is_aigc=True, **extra):
+    api, op, _ = world(tmp_path, monkeypatch, fake)
+    path = tmp_path / f"{op}.json"
+    ticket = json.loads(path.read_text())
+    ticket["request"] = {
+        "action": "post_private",
+        "sha256": SHA,
+        "caption": caption,
+        "is_aigc": is_aigc,
+        "duration_sec": 59.5,
+        **extra,
+    }
+    path.write_text(json.dumps(ticket))
+    monkeypatch.setenv("TT_ACTIONS", "upload_draft,post_private")
+    from tiktok_mcp.actions import Ticket
+
+    try:
+        return api, op, digest(Ticket.model_validate(ticket).model_dump(mode="json"))
+    except ValueError:
+        return api, op, "0" * 64  # an invalid ticket has no fingerprint
+
+
+def test_private_post_end_to_end(tmp_path, monkeypatch):
+    fake = PostFake()
+    api, op, fp = post_world(tmp_path, monkeypatch, fake)
+    result = execute(api, op, ACC, fp, "post_private")
+    assert result["state"] == "complete"
+    assert result["result"] == {
+        "publish_id": "v_pub_file~v2.1",
+        "sha256": SHA,
+        "destination": "self_only",
+    }
+    size = len(MEDIA)
+    assert fake.inits == [
+        {
+            "post_info": {
+                "title": CAPTION,
+                "privacy_level": "SELF_ONLY",
+                "disable_comment": False,
+                "disable_duet": True,
+                "disable_stitch": False,
+                "is_aigc": True,
+                "brand_content_toggle": False,
+                "brand_organic_toggle": False,
+            },
+            "source_info": {
+                "source": "FILE_UPLOAD",
+                "video_size": size,
+                "chunk_size": size,
+                "total_chunk_count": 1,
+            },
+        }
+    ]
+    assert fake.puts == [(f"bytes 0-{size - 1}/{size}", MEDIA)]
+
+
+def test_private_post_repeat_returns_receipt(tmp_path, monkeypatch):
+    fake = PostFake()
+    api, op, fp = post_world(tmp_path, monkeypatch, fake)
+    first = execute(api, op, ACC, fp, "post_private")
+    assert execute(api, op, ACC, fp, "post_private") == first
+    assert len(fake.puts) == 1 and fake.queries == 1
+
+
+def test_private_post_refused_without_self_only(tmp_path, monkeypatch):
+    fake = PostFake(creator={**CREATOR, "privacy_level_options": ["PUBLIC_TO_EVERYONE"]})
+    api, op, fp = post_world(tmp_path, monkeypatch, fake)
+    with pytest.raises(ToolError, match="Private posting unavailable"):
+        execute(api, op, ACC, fp, "post_private")
+    assert fake.inits == [] and receipt(api, op, ACC)["state"] == "absent"
+
+
+def test_private_post_privacy_cannot_be_widened(tmp_path, monkeypatch):
+    fake = PostFake()
+    api, op, fp = post_world(tmp_path, monkeypatch, fake, privacy_level="PUBLIC_TO_EVERYONE")
+    with pytest.raises(ToolError, match="Invalid approval"):
+        execute(api, op, ACC, fp, "post_private")
+    assert fake.inits == []
+
+
+def test_private_post_caption_limit_counts_utf16_units(tmp_path, monkeypatch):
+    fake = PostFake()
+    # 1100 emoji = 2200 UTF-16 units: the most TikTok takes.
+    api, op, fp = post_world(tmp_path, monkeypatch, fake, caption="\U0001f3ac" * 1100)
+    assert execute(api, op, ACC, fp, "post_private")["state"] == "complete"
+    (tmp_path / "ledger.sqlite").unlink()
+    api, op, fp = post_world(tmp_path, monkeypatch, PostFake(), caption="\U0001f3ac" * 1100 + "x")
+    with pytest.raises(ToolError, match="Invalid approval"):
+        execute(api, op, ACC, fp, "post_private")
+
+
+def test_private_post_needs_its_own_tool_and_enabled_action(tmp_path, monkeypatch):
+    fake = PostFake()
+    api, op, fp = post_world(tmp_path, monkeypatch, fake)
+    with pytest.raises(ToolError, match="Wrong tool"):
+        execute(api, op, ACC, fp)
+    monkeypatch.setenv("TT_ACTIONS", "upload_draft")
+    with pytest.raises(ToolError, match="disabled"):
+        execute(api, op, ACC, fp, "post_private")
+    assert fake.inits == []
+
+
+def test_draft_ticket_is_refused_by_the_post_tool(tmp_path, monkeypatch):
+    fake = Fake()
+    api, op, fp = world(tmp_path, monkeypatch, fake)
+    with pytest.raises(ToolError, match="Wrong tool"):
+        execute(api, op, ACC, fp, "post_private")
+    assert fake.inits == []
+
+
+def test_private_post_refused_when_longer_than_the_creator_may_post(tmp_path, monkeypatch):
+    fake = PostFake(creator={**CREATOR, "max_video_post_duration_sec": 59})
+    api, op, fp = post_world(tmp_path, monkeypatch, fake)
+    with pytest.raises(ToolError, match="too long for this account"):
+        execute(api, op, ACC, fp, "post_private")
+    assert fake.inits == [] and receipt(api, op, ACC)["state"] == "absent"
+
+
+def test_unaudited_client_refusal_names_its_code(tmp_path, monkeypatch):
+    class Unaudited(PostFake):
+        def __call__(self, req):
+            if req.url.path == "/v2/post/publish/video/init/":
+                error = {"code": "unaudited_client_can_only_post_to_private_accounts"}
+                return httpx.Response(403, json={"error": error})
+            return super().__call__(req)
+
+    api, op, fp = post_world(tmp_path, monkeypatch, Unaudited())
+    with pytest.raises(ToolError, match="reconcile"):
+        execute(api, op, ACC, fp, "post_private")
+    from tiktok_mcp.actions import upload
+
+    with pytest.raises(ToolError, match="unaudited_client_can_only_post_to_private_accounts"):
+        upload(api, {"Authorization": "Bearer secret"}, tmp_path / SHA, "post/publish/video/init/")

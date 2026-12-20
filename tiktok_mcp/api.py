@@ -26,6 +26,8 @@ KNOWN = {
     "invalid_publish_id",
     "token_not_authorized_for_specified_publish_id",
     "spam_risk_too_many_pending_share",
+    "privacy_level_option_mismatch",
+    "unaudited_client_can_only_post_to_private_accounts",
     "spam_risk_too_many_posts",
     "spam_risk_user_banned_from_posting",
     "reached_active_user_cap",

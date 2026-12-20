@@ -1,7 +1,9 @@
 """Write tickets are deposited by a trusted operator, never created through MCP.
 
-The only write is a draft: the video lands in the account's TikTok inbox and the owner posts it in
-the app. Nothing here can publish, delete or change a posted video.
+Two writes exist. A draft lands in the account's TikTok inbox and the owner posts it in the app. A
+private post goes straight to the profile with the approved caption, visible only to the owner
+(SELF_ONLY, fixed here, never taken from the ticket or the model); the owner widens it in the app.
+Nothing here can delete or change a posted video.
 """
 
 import hashlib
@@ -17,7 +19,7 @@ from uuid import UUID
 import httpx
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field
 
 from .api import PUBLISH, digest, now, require
 from .reads import READ, Account
@@ -28,6 +30,9 @@ MIB = 1024 * 1024
 CHUNK = 64_000_000
 MIN_CHUNK = 5 * MIB
 MAX_VIDEO = 4 * 1024 * MIB
+# TikTok: the post title (caption) holds at most 2200 UTF-16 runes.
+MAX_CAPTION = 2200
+PRIVATE = "SELF_ONLY"
 
 
 class Strict(BaseModel):
@@ -39,12 +44,27 @@ class Draft(Strict):
     sha256: Annotated[str, Field(pattern="^[a-f0-9]{64}$")]
 
 
+def utf16_limit(text):
+    if len(text.encode("utf-16-le")) // 2 > MAX_CAPTION:
+        raise ValueError("Caption too long")
+    return text
+
+
+class PrivatePost(Strict):
+    action: Literal["post_private"]
+    sha256: Annotated[str, Field(pattern="^[a-f0-9]{64}$")]
+    caption: Annotated[str, Field(min_length=1), AfterValidator(utf16_limit)]
+    is_aigc: bool
+    # Measured by the operator: TikTok requires checking it against the creator's maximum.
+    duration_sec: Annotated[float, Field(gt=0)]
+
+
 class Ticket(Strict):
     operation: UUID
     account: Account
     revision: Annotated[str, Field(min_length=1, max_length=128)]
     expires_at: AwareDatetime
-    request: Draft
+    request: Annotated[Draft | PrivatePost, Field(discriminator="action")]
 
 
 def get_ticket(operation, account):
@@ -66,12 +86,13 @@ def check_expiry(ticket):
     require(ticket.expires_at > datetime.now(UTC), "Approval expired")
 
 
-def media_file(draft):
-    path = Path(os.environ["TT_MEDIA"]) / draft.sha256
+def media_file(request):
+    path = Path(os.environ["TT_MEDIA"]) / request.sha256
     require(not path.is_symlink() and path.is_file(), "Missing approved media")
     with path.open("rb") as src:
         require(
-            hashlib.file_digest(src, "sha256").hexdigest() == draft.sha256, "Media digest mismatch"
+            hashlib.file_digest(src, "sha256").hexdigest() == request.sha256,
+            "Media digest mismatch",
         )
     require(0 < path.stat().st_size <= MAX_VIDEO, "Invalid media size")
     return path
@@ -87,19 +108,45 @@ def chunks(size):
     return chunk, ranges
 
 
-def upload_draft(api, auth, draft, path):
+def private_post_info(api, auth, post):
+    """The post settings: SELF_ONLY always, refused unless the creator is offered it right now."""
+    creator = api.call("post/publish/creator_info/query/", auth)
+    require(PRIVATE in creator.get("privacy_level_options", []), "Private posting unavailable")
+    longest = creator.get("max_video_post_duration_sec")
+    require(
+        isinstance(longest, int) and post.duration_sec <= longest,
+        "Video too long for this account",
+    )
+    return {
+        "post_info": {
+            "title": post.caption,
+            "privacy_level": PRIVATE,
+            # Interactions the creator turned off in the app stay off.
+            "disable_comment": bool(creator.get("comment_disabled")),
+            "disable_duet": bool(creator.get("duet_disabled")),
+            "disable_stitch": bool(creator.get("stitch_disabled")),
+            "is_aigc": post.is_aigc,
+            "brand_content_toggle": False,
+            "brand_organic_toggle": False,
+        }
+    }
+
+
+def upload(api, auth, path, init, extra=None):
+    """Init a FILE_UPLOAD at `init` and send the chunks; returns the publish_id."""
     size = path.stat().st_size
     chunk, ranges = chunks(size)
     data = api.call(
-        "post/publish/inbox/video/init/",
+        init,
         auth,
         json={
+            **(extra or {}),
             "source_info": {
                 "source": "FILE_UPLOAD",
                 "video_size": size,
                 "chunk_size": chunk,
                 "total_chunk_count": len(ranges),
-            }
+            },
         },
     )
     publish, url = data.get("publish_id", ""), data.get("upload_url", "")
@@ -126,7 +173,20 @@ def upload_draft(api, auth, draft, path):
                 raise ToolError("TikTok transport failure. Reconcile any pending write.") from None
             expected = 201 if i == len(ranges) - 1 else 206
             require(response.status_code == expected, f"TikTok upload HTTP {response.status_code}")
-    return {"publish_id": publish, "sha256": draft.sha256, "destination": "inbox"}
+    return publish
+
+
+def send(api, auth, request, path, post_info):
+    """A private post goes to the profile with its post_info; a draft goes to the inbox."""
+    if post_info:
+        init, destination = "post/publish/video/init/", "self_only"
+    else:
+        init, destination = "post/publish/inbox/video/init/", "inbox"
+    return {
+        "publish_id": upload(api, auth, path, init, post_info),
+        "sha256": request.sha256,
+        "destination": destination,
+    }
 
 
 def receipt(api, operation, account):
@@ -144,8 +204,9 @@ def receipt(api, operation, account):
     }
 
 
-def execute(api, operation, account, fingerprint):
+def execute(api, operation, account, fingerprint, action="upload_draft"):
     ticket = get_ticket(operation, account)
+    require(ticket.request.action == action, "Wrong tool for this approval")
     require(fingerprint == digest(ticket.model_dump(mode="json")), "Approval changed")
     prev = receipt(api, operation, account)
     if prev["state"] != "absent":
@@ -153,12 +214,14 @@ def execute(api, operation, account, fingerprint):
         return prev
     check_expiry(ticket)
     # TikTok holds at most 5 unposted drafts per user per 24 hours; refuse before spending one.
+    # Private posts count against the same local limit, which keeps both well under TikTok's caps.
     require(
         api.ledger.recent(account) < int(os.getenv("TT_LIMIT_DRAFTS", "5")),
         "Local draft limit reached",
     )
     path = media_file(ticket.request)
     auth, _ = api.identity(account)
+    extra = private_post_info(api, auth, ticket.request) if action == "post_private" else None
     check_expiry(ticket)
     try:
         with api.ledger.db() as db:
@@ -169,7 +232,7 @@ def execute(api, operation, account, fingerprint):
     except sqlite3.IntegrityError:
         raise ToolError("Operation already reserved. Check receipt.") from None
     try:
-        result = upload_draft(api, auth, ticket.request, path)
+        result = send(api, auth, ticket.request, path, extra)
         with api.ledger.db() as db:
             db.execute(
                 "UPDATE operations SET result=? WHERE id=?", (json.dumps(result), str(operation))
@@ -197,17 +260,18 @@ def writers(m, api):
     def tiktok_draft_status(
         account: Account, publish_id: Annotated[str, Field(pattern="^" + PUBLISH + "$")]
     ) -> dict[str, object]:
-        """Where a sent draft stands: processing, in the owner's inbox, posted or failed (with reason)."""
+        """Where a sent draft or private post stands: processing, in the owner's inbox, posted or
+        failed (with reason)."""
         auth, _ = api.identity(account)
         data = api.call("post/publish/status/fetch/", auth, json={"publish_id": publish_id})
         keep = ("status", "fail_reason", "uploaded_bytes", "publicaly_available_post_id")
         return {"retrieved_at": now(), **{k: data[k] for k in keep if k in data}}
 
-    @m.tool(
-        annotations=ToolAnnotations(
-            readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True
-        )
+    write = ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True
     )
+
+    @m.tool(annotations=write)
     def tiktok_execute_approved(
         account: Account,
         operation: UUID,
@@ -215,3 +279,13 @@ def writers(m, api):
     ) -> dict[str, object]:
         """Send one approved video to the account's TikTok drafts. Inspect preview_action first."""
         return execute(api, operation, account, fingerprint)
+
+    @m.tool(annotations=write)
+    def tiktok_post_private(
+        account: Account,
+        operation: UUID,
+        fingerprint: Annotated[str, Field(pattern="^[a-f0-9]{64}$")],
+    ) -> dict[str, object]:
+        """Post one approved video to the account's profile with its approved caption, visible only
+        to the owner (SELF_ONLY). Inspect preview_action first."""
+        return execute(api, operation, account, fingerprint, "post_private")

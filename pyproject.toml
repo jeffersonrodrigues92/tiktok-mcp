@@ -4,7 +4,7 @@ version = "0.1.0"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 readme = "README.md"
-description = "TikTok account reads and approved draft uploads over MCP"
+description = "TikTok account reads, approved draft uploads and private posts over MCP"
 requires-python = ">=3.12,<3.14"
 dependencies = ["mcp==1.30.0", "httpx>=0.28.1,<1", "uvicorn>=0.34,<1"]
 
