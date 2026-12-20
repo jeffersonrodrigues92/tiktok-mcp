@@ -1,3 +1,4 @@
+import os
 from typing import Annotated
 
 from mcp.types import ToolAnnotations
@@ -21,20 +22,26 @@ VIDEO_FIELDS = (
 )
 
 
+def configured(account):
+    """The account a read is for: the one the caller names, or the server's own when it names none.
+    A gateway session leaves it out, so the model never chooses the account."""
+    return account or os.getenv("TT_OPEN_ID", "")
+
+
 def authorized(m, api):
     @m.tool(annotations=READ)
-    def tiktok_profile(account: Account) -> dict[str, object]:
+    def tiktok_profile(account: Account | None = None) -> dict[str, object]:
         """The authorized account's profile and totals (followers, likes, public videos)."""
-        auth, _ = api.identity(account)
+        auth, _ = api.identity(configured(account))
         user = api.call("user/info/", auth, method="GET", params={"fields": PROFILE})
         return {"source": "user/info", "retrieved_at": now(), "user": user.get("user", {})}
 
     @m.tool(annotations=READ)
     def tiktok_videos(
-        account: Account, cursor: Cursor | None = None, count: Count = 20
+        cursor: Cursor | None = None, count: Count = 20, account: Account | None = None
     ) -> dict[str, object]:
         """The account's public videos, newest first, with views, likes, comments and shares."""
-        auth, _ = api.identity(account)
+        auth, _ = api.identity(configured(account))
         body = {"max_count": count, **({"cursor": cursor} if cursor is not None else {})}
         data = api.call("video/list/", auth, params={"fields": VIDEO_FIELDS}, json=body)
         return {
@@ -45,9 +52,9 @@ def authorized(m, api):
         }
 
     @m.tool(annotations=READ)
-    def tiktok_video_stats(account: Account, ids: VideoIds) -> dict[str, object]:
+    def tiktok_video_stats(ids: VideoIds, account: Account | None = None) -> dict[str, object]:
         """Current numbers for up to 20 of the account's videos, by id."""
-        auth, _ = api.identity(account)
+        auth, _ = api.identity(configured(account))
         data = api.call(
             "video/query/",
             auth,

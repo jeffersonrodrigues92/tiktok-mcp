@@ -114,3 +114,27 @@ def test_unknown_error_codes_stay_generic(tmp_path):
     with pytest.raises(ToolError) as e:
         api.call("video/list/", {})
     assert str(e.value) == "TikTok HTTP 400"
+
+
+def test_reads_default_to_the_configured_account(tmp_path, monkeypatch):
+    env(monkeypatch, tmp_path)
+    seen = []
+
+    def list_(req):
+        return httpx.Response(200, json={"data": {"videos": [], "has_more": False}, "error": OK})
+
+    _, m = server(tmp_path, answer(seen, list_))
+    assert call(m, "tiktok_videos")["videos"] == []
+    assert [r.url.path for r in seen] == ["/v2/user/info/", "/v2/video/list/"]
+
+
+def test_unconfigured_server_refuses_without_an_account(tmp_path, monkeypatch):
+    env(monkeypatch, tmp_path)
+    monkeypatch.delenv("TT_OPEN_ID")
+    seen = []
+    api, _ = server(tmp_path, answer(seen, lambda r: None))
+    from tiktok_mcp.reads import configured
+
+    with pytest.raises(ToolError, match="Account denied"):
+        api.identity(configured(None))
+    assert seen == []

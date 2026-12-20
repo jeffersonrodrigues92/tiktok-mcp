@@ -26,13 +26,15 @@ the `upload_url` TikTok returns (accepted only on `https://*.tiktokapis.com`).
 ### Account reads
 
 Both `--mode owner` and `--mode writer` serve one account, the `open_id` in `TT_OPEN_ID`. Each call
-first checks with `GET /user/info/` that the access token belongs to that account.
+first checks with `GET /user/info/` that the access token belongs to that account. A read that names no
+account reads that one, so a gateway session can leave the account out of the model's hands; naming
+another account is refused before any request leaves.
 
 | Tool and arguments | HTTP request | Scope |
 |---|---|---|
-| `tiktok_profile(account)` | `GET /user/info/` | `user.info.basic`, `user.info.profile`, `user.info.stats` |
-| `tiktok_videos(account, cursor?, count?)` | `POST /video/list/` (public videos, newest first, up to 20) | `video.list` |
-| `tiktok_video_stats(account, ids)` | `POST /video/query/` (up to 20 ids) | `video.list` |
+| `tiktok_profile(account?)` | `GET /user/info/` | `user.info.basic`, `user.info.profile`, `user.info.stats` |
+| `tiktok_videos(cursor?, count?, account?)` | `POST /video/list/` (public videos, newest first, up to 20) | `video.list` |
+| `tiktok_video_stats(ids, account?)` | `POST /video/query/` (up to 20 ids) | `video.list` |
 
 ### Writer tools
 
