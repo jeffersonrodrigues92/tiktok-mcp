@@ -95,5 +95,6 @@ def test_refresh_refuses_wrong_scope_or_account(tmp_path):
         operator.issue(tmp_path, "writer", False, transport=httpx.MockTransport(fake))
 
 
-def test_writer_scopes_add_upload_and_direct_post_only():
-    assert set(operator.SCOPES["writer"]) - set(OWNER) == {"video.upload", "video.publish"}
+def test_writer_adds_upload_and_publisher_adds_direct_post():
+    assert set(operator.SCOPES["writer"]) - set(OWNER) == {"video.upload"}
+    assert set(operator.SCOPES["publisher"]) - set(operator.SCOPES["writer"]) == {"video.publish"}
