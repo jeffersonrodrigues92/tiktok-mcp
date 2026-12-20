@@ -169,16 +169,16 @@ def test_writer_tools(tmp_path, monkeypatch):
     api, _, _ = world(tmp_path, monkeypatch, Fake())
     tools = {t.name: t for t in asyncio.run(build(api, "writer").list_tools())}
     assert set(tools) == {
-        "profile",
-        "videos",
-        "video_stats",
-        "preview_action",
-        "action_receipt",
-        "draft_status",
-        "execute_approved",
+        "tiktok_profile",
+        "tiktok_videos",
+        "tiktok_video_stats",
+        "tiktok_preview_action",
+        "tiktok_action_receipt",
+        "tiktok_draft_status",
+        "tiktok_execute_approved",
     }
     writes = [n for n, t in tools.items() if not t.annotations.readOnlyHint]
-    assert writes == ["execute_approved"]
+    assert writes == ["tiktok_execute_approved"]
 
 
 def test_writer_needs_full_configuration(tmp_path, monkeypatch):

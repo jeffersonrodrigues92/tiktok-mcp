@@ -30,9 +30,9 @@ first checks with `GET /user/info/` that the access token belongs to that accoun
 
 | Tool and arguments | HTTP request | Scope |
 |---|---|---|
-| `profile(account)` | `GET /user/info/` | `user.info.basic`, `user.info.profile`, `user.info.stats` |
-| `videos(account, cursor?, count?)` | `POST /video/list/` (public videos, newest first, up to 20) | `video.list` |
-| `video_stats(account, ids)` | `POST /video/query/` (up to 20 ids) | `video.list` |
+| `tiktok_profile(account)` | `GET /user/info/` | `user.info.basic`, `user.info.profile`, `user.info.stats` |
+| `tiktok_videos(account, cursor?, count?)` | `POST /video/list/` (public videos, newest first, up to 20) | `video.list` |
+| `tiktok_video_stats(account, ids)` | `POST /video/query/` (up to 20 ids) | `video.list` |
 
 ### Writer tools
 
@@ -42,10 +42,10 @@ under its SHA-256, and the hash is checked again before sending.
 
 | Tool and arguments | What it does |
 |---|---|
-| `preview_action(account, operation)` | Shows the ticket and its fingerprint. Contacts nothing. |
-| `execute_approved(account, operation, fingerprint)` | Sends the video to the account's drafts: `POST /post/publish/inbox/video/init/`, then the chunks with `PUT upload_url`. |
-| `action_receipt(account, operation)` | The local record: `absent`, `complete` or `reconcile`. A repeated execute returns it without uploading again. |
-| `draft_status(account, publish_id)` | `POST /post/publish/status/fetch/`: processing, in the inbox, posted or failed, with the reason. |
+| `tiktok_preview_action(account, operation)` | Shows the ticket and its fingerprint. Contacts nothing. |
+| `tiktok_execute_approved(account, operation, fingerprint)` | Sends the video to the account's drafts: `POST /post/publish/inbox/video/init/`, then the chunks with `PUT upload_url`. |
+| `tiktok_action_receipt(account, operation)` | The local record: `absent`, `complete` or `reconcile`. A repeated execute returns it without uploading again. |
+| `tiktok_draft_status(account, publish_id)` | `POST /post/publish/status/fetch/`: processing, in the inbox, posted or failed, with the reason. |
 
 Ticket (`<operation>.json`):
 

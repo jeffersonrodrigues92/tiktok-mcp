@@ -181,7 +181,7 @@ def execute(api, operation, account, fingerprint):
 
 def writers(m, api):
     @m.tool(annotations=READ)
-    def preview_action(account: Account, operation: UUID) -> dict[str, object]:
+    def tiktok_preview_action(account: Account, operation: UUID) -> dict[str, object]:
         """Inspect an externally approved operation and fingerprint without contacting TikTok."""
         t = get_ticket(operation, account)
         check_expiry(t)
@@ -189,12 +189,12 @@ def writers(m, api):
         return {"approval": data, "fingerprint": digest(data)}
 
     @m.tool(annotations=READ)
-    def action_receipt(account: Account, operation: UUID) -> dict[str, object]:
+    def tiktok_action_receipt(account: Account, operation: UUID) -> dict[str, object]:
         """Look up an operation. Reconcile uncertain outcomes, never automatically retry."""
         return receipt(api, operation, account)
 
     @m.tool(annotations=READ)
-    def draft_status(
+    def tiktok_draft_status(
         account: Account, publish_id: Annotated[str, Field(pattern="^" + PUBLISH + "$")]
     ) -> dict[str, object]:
         """Where a sent draft stands: processing, in the owner's inbox, posted or failed (with reason)."""
@@ -208,7 +208,7 @@ def writers(m, api):
             readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True
         )
     )
-    def execute_approved(
+    def tiktok_execute_approved(
         account: Account,
         operation: UUID,
         fingerprint: Annotated[str, Field(pattern="^[a-f0-9]{64}$")],

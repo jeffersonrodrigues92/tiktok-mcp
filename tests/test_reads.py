@@ -42,7 +42,7 @@ def answer(seen, extra=None):
 def test_owner_tools_are_read_only(tmp_path):
     _, m = server(tmp_path, lambda r: None)
     tools = asyncio.run(m.list_tools())
-    assert {t.name for t in tools} == {"profile", "videos", "video_stats"}
+    assert {t.name for t in tools} == {"tiktok_profile", "tiktok_videos", "tiktok_video_stats"}
     assert all(t.annotations.readOnlyHint for t in tools)
 
 
@@ -58,7 +58,7 @@ def test_videos_list_and_paging(tmp_path, monkeypatch):
         return httpx.Response(200, json={"data": data, "error": OK})
 
     _, m = server(tmp_path, answer(seen, list_))
-    result = call(m, "videos", account=ACC, count=5, cursor=1643332803000)
+    result = call(m, "tiktok_videos", account=ACC, count=5, cursor=1643332803000)
     assert result["videos"] == [{"id": "7"}] and result["next_cursor"] == 1
 
 
@@ -70,7 +70,7 @@ def test_stats_dedupes_ids(tmp_path, monkeypatch):
         return httpx.Response(200, json={"data": {"videos": []}, "error": OK})
 
     _, m = server(tmp_path, answer([], query))
-    assert call(m, "video_stats", account=ACC, ids=["1", "2", "1"])["videos"] == []
+    assert call(m, "tiktok_video_stats", account=ACC, ids=["1", "2", "1"])["videos"] == []
 
 
 def test_foreign_account_never_reaches_tiktok(tmp_path, monkeypatch):

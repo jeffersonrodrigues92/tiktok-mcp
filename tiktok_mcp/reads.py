@@ -23,14 +23,14 @@ VIDEO_FIELDS = (
 
 def authorized(m, api):
     @m.tool(annotations=READ)
-    def profile(account: Account) -> dict[str, object]:
+    def tiktok_profile(account: Account) -> dict[str, object]:
         """The authorized account's profile and totals (followers, likes, public videos)."""
         auth, _ = api.identity(account)
         user = api.call("user/info/", auth, method="GET", params={"fields": PROFILE})
         return {"source": "user/info", "retrieved_at": now(), "user": user.get("user", {})}
 
     @m.tool(annotations=READ)
-    def videos(
+    def tiktok_videos(
         account: Account, cursor: Cursor | None = None, count: Count = 20
     ) -> dict[str, object]:
         """The account's public videos, newest first, with views, likes, comments and shares."""
@@ -45,7 +45,7 @@ def authorized(m, api):
         }
 
     @m.tool(annotations=READ)
-    def video_stats(account: Account, ids: VideoIds) -> dict[str, object]:
+    def tiktok_video_stats(account: Account, ids: VideoIds) -> dict[str, object]:
         """Current numbers for up to 20 of the account's videos, by id."""
         auth, _ = api.identity(account)
         data = api.call(
