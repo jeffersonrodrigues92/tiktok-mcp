@@ -34,6 +34,7 @@ SCOPES = {
         "user.info.stats",
         "video.list",
         "video.upload",
+        "video.publish",
     ],
 }
 VERIFIER = string.ascii_letters + string.digits + "-._~"

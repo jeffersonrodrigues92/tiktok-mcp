@@ -1,11 +1,12 @@
 # TikTok MCP
 
 A standalone Model Context Protocol server for one TikTok account: its profile and video numbers, and
-individually approved uploads to the account's **drafts**. It exposes **7 tools** across two modes. The
-default mode is read-only.
+individually approved uploads, either to the account's **drafts** or as a **private post** with its
+caption. It exposes **8 tools** across two modes. The default mode is read-only.
 
-It can never publish, delete or change a posted video. A draft lands in the TikTok app's inbox and
-the account owner posts it there.
+It can never publish publicly, delete or change a posted video. A draft lands in the TikTok app's
+inbox and the account owner posts it there. A private post goes to the profile visible only to the
+owner (`SELF_ONLY`, fixed in the code, never an argument), who widens it in the app.
 
 [Methods](#methods-and-endpoints) · [Account reads](#account-reads) · [Writer tools](#writer-tools) ·
 [TikTok app](#tiktok-app) · [OAuth](#account-access-with-oauth) · [Docker](#docker-and-private-http) ·
@@ -38,7 +39,7 @@ another account is refused before any request leaves.
 
 ### Writer tools
 
-`--mode writer` adds the draft upload. A write needs a **ticket**: a JSON file an operator places in
+`--mode writer` adds the two writes. A write needs a **ticket**: a JSON file an operator places in
 `TT_APPROVALS`, never something a client can create through MCP. The video must sit in `TT_MEDIA`
 under its SHA-256, and the hash is checked again before sending.
 
@@ -47,7 +48,8 @@ under its SHA-256, and the hash is checked again before sending.
 | `tiktok_preview_action(account, operation)` | Shows the ticket and its fingerprint. Contacts nothing. |
 | `tiktok_execute_approved(account, operation, fingerprint)` | Sends the video to the account's drafts: `POST /post/publish/inbox/video/init/`, then the chunks with `PUT upload_url`. |
 | `tiktok_action_receipt(account, operation)` | The local record: `absent`, `complete` or `reconcile`. A repeated execute returns it without uploading again. |
-| `tiktok_draft_status(account, publish_id)` | `POST /post/publish/status/fetch/`: processing, in the inbox, posted or failed, with the reason. |
+| `tiktok_post_private(account, operation, fingerprint)` | Posts the video with the ticket's caption, visible only to the owner: `POST /post/publish/creator_info/query/` (refused unless `SELF_ONLY` is offered), `POST /post/publish/video/init/` with `privacy_level: SELF_ONLY`, then the chunks with `PUT upload_url`. |
+| `tiktok_draft_status(account, publish_id)` | `POST /post/publish/status/fetch/` for a draft or a post: processing, in the inbox, posted or failed, with the reason. |
 
 Ticket (`<operation>.json`):
 
@@ -61,6 +63,25 @@ Ticket (`<operation>.json`):
 }
 ```
 
+A private post's ticket carries the approved caption (TikTok's `title`, at most 2200 UTF-16 units,
+refused if longer), whether the video is AI-generated (`is_aigc`) and its length in seconds
+(`duration_sec`, refused when longer than the creator's `max_video_post_duration_sec`). There is no
+privacy field: a ticket with one is refused.
+
+```json
+"request": {
+  "action": "post_private",
+  "sha256": "<sha256 of the mp4>",
+  "caption": "The approved caption #tag",
+  "is_aigc": true,
+  "duration_sec": 59.5
+}
+```
+
+Each tool executes only its own action (`upload_draft` with `tiktok_execute_approved`, `post_private`
+with `tiktok_post_private`), and only when it is listed in `TT_ACTIONS`. Comments, duets and stitches
+follow what the creator set in the app; brand-content toggles are off.
+
 The fingerprint is the SHA-256 of the ticket; a ticket changed after preview is refused. An expired
 ticket, a disabled action (`TT_ACTIONS`), another account or a changed file is refused before any
 upload. An upload that stops halfway is left as `reconcile`, never retried on its own.
@@ -70,9 +91,15 @@ upload. An upload that stops halfway is left as `reconcile`, never retried on it
 1. Create an app at [developers.tiktok.com](https://developers.tiktok.com), platform **Desktop**.
 2. Add **Login Kit** with the redirect URI `http://127.0.0.1:*/callback/`.
 3. Add the **Display API** (`user.info.basic`, `user.info.profile`, `user.info.stats`, `video.list`)
-   and, for writer mode, the **Content Posting API** (`video.upload`).
-4. Until TikTok audits the app, it serves only the accounts added as its testers, and uploads stay
-   private.
+   and, for writer mode, the **Content Posting API** (`video.upload`, and `video.publish` with
+   **Direct Post** turned on in the product's configuration).
+4. Until TikTok audits the app, it serves only the accounts added as its testers, and every post is
+   restricted to `SELF_ONLY`, which is all `tiktok_post_private` ever asks for. TikTok's
+   [Content Sharing Guidelines](https://developers.tiktok.com/doc/content-sharing-guidelines) add
+   two limits for an unaudited app: at most 5 posting users per 24 hours, and the posting account
+   must itself be set to private at the time of posting (otherwise
+   `unaudited_client_can_only_post_to_private_accounts`). To show a post later, the owner makes the
+   account public and sets the post to Everyone in the app.
 
 ## Account access with OAuth
 
@@ -96,7 +123,9 @@ uv run python oauth_operator.py refresh --mode owner --folder ~/.tiktok-mcp
 ```
 
 Each refresh replaces the refresh token; the old one stops working, so the helper always keeps the
-newest. Use `--mode writer` on both commands to add `video.upload`.
+newest. Use `--mode writer` on both commands to add `video.upload` and `video.publish`. A writer grant
+issued before `video.publish` joined the set is refused on refresh (`Scope mismatch`): run `login
+--mode writer` again so the owner consents to the new scope.
 
 ## Docker and private HTTP
 
@@ -114,6 +143,8 @@ published port: attach your gateway to its private network. The ledger lives in 
 
 - TikTok keeps at most 5 unposted drafts per user in 24 hours. The server refuses a sixth locally
   (`TT_LIMIT_DRAFTS`, default 5) before spending an upload.
+- Drafts and private posts share that local 24-hour limit. TikTok also caps direct posts per creator
+  (typically about 15 in 24 hours, shared across apps).
 - Upload init: 6 requests per minute per token; status: 30 per minute; reads: 600 per minute.
 - A video up to 64,000,000 bytes goes in one chunk; a larger one in 64,000,000-byte chunks, the last
   carrying the rest. Files up to 4 GiB.

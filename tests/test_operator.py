@@ -93,3 +93,7 @@ def test_refresh_refuses_wrong_scope_or_account(tmp_path):
     assert not (tmp_path / "export").exists()
     with pytest.raises(ValueError, match="Scope"):
         operator.issue(tmp_path, "writer", False, transport=httpx.MockTransport(fake))
+
+
+def test_writer_scopes_add_upload_and_direct_post_only():
+    assert set(operator.SCOPES["writer"]) - set(OWNER) == {"video.upload", "video.publish"}
