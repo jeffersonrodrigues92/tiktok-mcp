@@ -123,9 +123,10 @@ uv run python oauth_operator.py refresh --mode owner --folder ~/.tiktok-mcp
 ```
 
 Each refresh replaces the refresh token; the old one stops working, so the helper always keeps the
-newest. Use `--mode writer` on both commands to add `video.upload` and `video.publish`. A writer grant
-issued before `video.publish` joined the set is refused on refresh (`Scope mismatch`): run `login
---mode writer` again so the owner consents to the new scope.
+newest. Use `--mode writer` on both commands to add `video.upload` (drafts), or `--mode publisher` to
+add `video.upload` and `video.publish` (drafts and private posts). A grant is refreshed only in the
+mode it was issued for (`Scope mismatch` otherwise): moving from writer to publisher takes a new
+`login --mode publisher`, after Direct Post is turned on in the app.
 
 ## Docker and private HTTP
 

@@ -34,6 +34,14 @@ SCOPES = {
         "user.info.stats",
         "video.list",
         "video.upload",
+    ],
+    # Direct Post: needs Direct Post turned on in the developer app, so drafts never depend on it.
+    "publisher": [
+        "user.info.basic",
+        "user.info.profile",
+        "user.info.stats",
+        "video.list",
+        "video.upload",
         "video.publish",
     ],
 }
@@ -202,7 +210,7 @@ if __name__ == "__main__":
     os.umask(0o077)
     p = argparse.ArgumentParser()
     p.add_argument("command", choices=["login", "refresh"])
-    p.add_argument("--mode", choices=["owner", "writer"], default="owner")
+    p.add_argument("--mode", choices=sorted(SCOPES), default="owner")
     p.add_argument("--account", help="expected open_id; login prints it when omitted")
     p.add_argument("--folder", type=Path, required=True)
     args = p.parse_args()
