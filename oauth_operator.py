@@ -12,6 +12,7 @@ import logging
 import os
 import secrets
 import string
+import sys
 import tempfile
 import time
 import webbrowser
@@ -112,6 +113,16 @@ def verify(grant, scopes, expected, transport=None):
         raise ValueError("Account mismatch")
 
 
+def show(url):
+    """Print the consent link as well: the default browser may be another one, or none may open."""
+    print(
+        "Open this link and authorize with the channel's account:\n" + url,
+        file=sys.stderr,
+        flush=True,
+    )
+    webbrowser.open(url)
+
+
 def issue(root, mode, login, account=None, transport=None, browser=None):
     if not root.is_absolute() or root.is_symlink():
         raise ValueError("Unsafe credentials folder")
@@ -127,7 +138,7 @@ def issue(root, mode, login, account=None, transport=None, browser=None):
             verifier, challenge = pkce()
             state = secrets.token_urlsafe(24)
             redirect, wait = callback()
-            (browser or webbrowser.open)(
+            (browser or show)(
                 AUTHORIZE
                 + "?"
                 + urlencode(
