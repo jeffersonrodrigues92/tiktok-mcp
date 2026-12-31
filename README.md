@@ -47,7 +47,7 @@ under its SHA-256, and the hash is checked again before sending.
 |---|---|
 | `tiktok_preview_action(account, operation)` | Shows the ticket and its fingerprint. Contacts nothing. |
 | `tiktok_execute_approved(account, operation, fingerprint)` | Sends the video to the account's drafts: `POST /post/publish/inbox/video/init/`, then the chunks with `PUT upload_url`. |
-| `tiktok_action_receipt(account, operation)` | The local record: `absent`, `complete` or `reconcile`. A repeated execute returns it without uploading again. |
+| `tiktok_action_receipt(account, operation)` | The local record: `absent`, `complete`, `refused` or `reconcile`, the last two with `failure` (`stage`, `cause`, `publish_id`). A repeated execute returns it without uploading again. |
 | `tiktok_post_private(account, operation, fingerprint)` | Posts the video with the ticket's caption, visible only to the owner: `POST /post/publish/creator_info/query/` (refused unless `SELF_ONLY` is offered), `POST /post/publish/video/init/` with `privacy_level: SELF_ONLY`, then the chunks with `PUT upload_url`. |
 | `tiktok_draft_status(account, publish_id)` | `POST /post/publish/status/fetch/` for a draft or a post: processing, in the inbox, posted or failed, with the reason. |
 
@@ -84,7 +84,18 @@ follow what the creator set in the app; brand-content toggles are off.
 
 The fingerprint is the SHA-256 of the ticket; a ticket changed after preview is refused. An expired
 ticket, a disabled action (`TT_ACTIONS`), another account or a changed file is refused before any
-upload. An upload that stops halfway is left as `reconcile`, never retried on its own.
+upload.
+
+An operation that did not finish keeps where it stopped, and is never retried on its own:
+
+| `state` | `failure.stage` | Meaning |
+|---|---|---|
+| `refused` | `init_refused` | TikTok answered the init with an error. Nothing was sent, no draft or post exists; a new ticket may try again. |
+| `reconcile` | `transfer_failed` | The init was accepted and a chunk failed. Settle it with `tiktok_draft_status` and `failure.publish_id`. |
+| `reconcile` | `unknown` | No clear answer (transport failure, a gateway error, the process died), or an operation recorded before causes were kept. |
+
+`failure.cause` holds only the HTTP status and TikTok's error code (`[a-z_]`, up to 64 characters),
+never a token, an upload URL or a response body.
 
 ## TikTok app
 
@@ -144,7 +155,7 @@ published port: attach your gateway to its private network. The ledger lives in 
 
 - TikTok keeps at most 5 unposted drafts per user in 24 hours. The server refuses a sixth locally
   (`TT_LIMIT_DRAFTS`, default 5) before spending an upload.
-- Drafts and private posts share that local 24-hour limit. TikTok also caps direct posts per creator
+- Drafts and private posts share that local 24-hour limit; a `refused` operation does not count. TikTok also caps direct posts per creator
   (typically about 15 in 24 hours, shared across apps).
 - Upload init: 6 requests per minute per token; status: 30 per minute; reads: 600 per minute.
 - A video up to 64,000,000 bytes goes in one chunk; a larger one in 64,000,000-byte chunks, the last

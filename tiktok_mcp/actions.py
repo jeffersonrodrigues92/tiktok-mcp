@@ -9,6 +9,7 @@ Nothing here can delete or change a posted video.
 import hashlib
 import json
 import os
+import re
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,7 +22,16 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field
 
-from .api import PUBLISH, digest, now, require
+from .api import (
+    INIT_REFUSED,
+    PUBLISH,
+    TRANSFER_FAILED,
+    UNKNOWN,
+    Refused,
+    digest,
+    now,
+    require,
+)
 from .reads import READ, Account
 
 MIB = 1024 * 1024
@@ -33,6 +43,10 @@ MAX_VIDEO = 4 * 1024 * MIB
 # TikTok: the post title (caption) holds at most 2200 UTF-16 runes.
 MAX_CAPTION = 2200
 PRIVATE = "SELF_ONLY"
+
+
+class TransferFailed(ToolError):
+    """The init was accepted and a chunk did not go through."""
 
 
 class Strict(BaseModel):
@@ -132,7 +146,7 @@ def private_post_info(api, auth, post):
     }
 
 
-def upload(api, auth, path, init, extra=None):
+def upload(api, auth, operation, path, init, extra=None):
     """Init a FILE_UPLOAD at `init` and send the chunks; returns the publish_id."""
     size = path.stat().st_size
     chunk, ranges = chunks(size)
@@ -150,11 +164,19 @@ def upload(api, auth, path, init, extra=None):
         },
     )
     publish, url = data.get("publish_id", ""), data.get("upload_url", "")
+    if isinstance(publish, str) and re.fullmatch(PUBLISH, publish):
+        api.ledger.accepted(operation, publish)
     parts = urlsplit(url)
     require(
         parts.scheme == "https" and (parts.hostname or "").endswith(".tiktokapis.com") and publish,
         "Unexpected upload destination",
     )
+    transfer(api, path, url, ranges)
+    return publish
+
+
+def transfer(api, path, url, ranges):
+    size = ranges[-1][1] + 1
     with path.open("rb") as src, api.client() as client:
         for i, (first, last) in enumerate(ranges):
             src.seek(first)
@@ -170,38 +192,65 @@ def upload(api, auth, path, init, extra=None):
                     },
                 )
             except httpx.HTTPError:
-                raise ToolError("TikTok transport failure. Reconcile any pending write.") from None
+                raise TransferFailed("TikTok transport failure") from None
             expected = 201 if i == len(ranges) - 1 else 206
-            require(response.status_code == expected, f"TikTok upload HTTP {response.status_code}")
-    return publish
+            if response.status_code != expected:
+                raise TransferFailed(f"TikTok upload HTTP {response.status_code}")
 
 
-def send(api, auth, request, path, post_info):
+def send(api, auth, operation, request, path, post_info):
     """A private post goes to the profile with its post_info; a draft goes to the inbox."""
     if post_info:
         init, destination = "post/publish/video/init/", "self_only"
     else:
         init, destination = "post/publish/inbox/video/init/", "inbox"
     return {
-        "publish_id": upload(api, auth, path, init, post_info),
+        "publish_id": upload(api, auth, operation, path, init, post_info),
         "sha256": request.sha256,
         "destination": destination,
     }
 
 
 def receipt(api, operation, account):
+    """`refused` is final (TikTok accepted nothing); `reconcile` is an outcome nobody knows yet."""
     require(account == os.getenv("TT_OPEN_ID"), "Account denied")
     with api.ledger.db() as db:
         row = db.execute(
-            "SELECT hash,result FROM operations WHERE id=? AND account=?", (str(operation), account)
+            "SELECT hash,result,stage,cause,publish_id FROM operations o "
+            "LEFT JOIN traces t ON t.id=o.id WHERE o.id=? AND account=?",
+            (str(operation), account),
         ).fetchone()
     if not row:
         return {"state": "absent"}
+    fingerprint, result, stage, cause, publish = row
+    if result:
+        return {"state": "complete", "fingerprint": fingerprint, "result": json.loads(result)}
     return {
-        "state": "complete" if row[1] else "reconcile",
-        "fingerprint": row[0],
-        "result": json.loads(row[1]) if row[1] else None,
+        "state": "refused" if stage == INIT_REFUSED else "reconcile",
+        "fingerprint": fingerprint,
+        "result": None,
+        "failure": {"stage": stage or UNKNOWN, "cause": cause, "publish_id": publish},
     }
+
+
+def record_failure(api, operation, error):
+    """Keep where the send stopped and why, and return the error to raise. A ToolError's text is
+    written by this server, so it is safe to keep; of any other error only the type is."""
+    if isinstance(error, Refused):
+        stage = INIT_REFUSED
+    else:
+        stage = TRANSFER_FAILED if isinstance(error, TransferFailed) else UNKNOWN
+    cause = str(error) if isinstance(error, ToolError) else f"Unexpected {type(error).__name__}"
+    try:
+        api.ledger.failed(operation, stage, cause)
+    except sqlite3.Error:
+        stage = UNKNOWN  # the receipt will not say it was refused, so neither does the error
+    if stage == INIT_REFUSED:
+        return ToolError(f"Upload refused ({cause}). No draft or post exists")
+    return ToolError(
+        f"Upload unfinished ({stage}: {cause}). "
+        "Check receipt and reconcile remote state before another action"
+    )
 
 
 def execute(api, operation, account, fingerprint, action="upload_draft"):
@@ -232,13 +281,13 @@ def execute(api, operation, account, fingerprint, action="upload_draft"):
     except sqlite3.IntegrityError:
         raise ToolError("Operation already reserved. Check receipt.") from None
     try:
-        result = send(api, auth, ticket.request, path, extra)
+        result = send(api, auth, operation, ticket.request, path, extra)
         with api.ledger.db() as db:
             db.execute(
                 "UPDATE operations SET result=? WHERE id=?", (json.dumps(result), str(operation))
             )
-    except Exception:
-        raise ToolError("Check receipt and reconcile remote state before another action") from None
+    except Exception as error:
+        raise record_failure(api, operation, error) from None
     return receipt(api, operation, account)
 
 
@@ -253,7 +302,8 @@ def writers(m, api):
 
     @m.tool(annotations=READ)
     def tiktok_action_receipt(account: Account, operation: UUID) -> dict[str, object]:
-        """Look up an operation. Reconcile uncertain outcomes, never automatically retry."""
+        """Look up an operation, with the stage and cause of a failure. `refused`: TikTok accepted
+        nothing. Reconcile uncertain outcomes, never automatically retry."""
         return receipt(api, operation, account)
 
     @m.tool(annotations=READ)

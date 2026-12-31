@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import sqlite3
 from uuid import uuid4
 
 import httpx
@@ -347,9 +348,177 @@ def test_unaudited_client_refusal_names_its_code(tmp_path, monkeypatch):
             return super().__call__(req)
 
     api, op, fp = post_world(tmp_path, monkeypatch, Unaudited())
-    with pytest.raises(ToolError, match="reconcile"):
-        execute(api, op, ACC, fp, "post_private")
-    from tiktok_mcp.actions import upload
-
     with pytest.raises(ToolError, match="unaudited_client_can_only_post_to_private_accounts"):
-        upload(api, {"Authorization": "Bearer secret"}, tmp_path / SHA, "post/publish/video/init/")
+        execute(api, op, ACC, fp, "post_private")
+    assert receipt(api, op, ACC)["state"] == "refused"
+
+
+class InitAnswers(Fake):
+    """The draft init answers with this response, or fails with this exception."""
+
+    def __init__(self, answer):
+        super().__init__()
+        self.answer = answer
+
+    def __call__(self, req):
+        if req.url.path != "/v2/post/publish/inbox/video/init/":
+            return super().__call__(req)
+        self.inits.append(json.loads(req.content))
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+class TransferAnswers(Fake):
+    def __init__(self, answer):
+        super().__init__()
+        self.answer = answer
+
+    def __call__(self, req):
+        if req.method != "PUT":
+            return super().__call__(req)
+        self.puts.append(req.headers["Content-Range"])
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+def refusal(code, status=403, **body):
+    error = {"code": code, "message": "secret text", "log_id": "x"}
+    return httpx.Response(status, json={"error": error, **body})
+
+
+@pytest.mark.parametrize(
+    ("answer", "cause"),
+    [
+        (refusal("spam_risk_too_many_pending_share"), "HTTP 403 spam_risk_too_many_pending_share"),
+        (refusal("a_code_nobody_documented", 200), "HTTP 200 a_code_nobody_documented"),
+        (refusal("Leak <b>x</b>", 400), "HTTP 400"),
+        (refusal("line_break\n", 400), "HTTP 400"),
+        (refusal("a" * 65, 400), "HTTP 400"),
+        (refusal(7, 400), "HTTP 400"),
+        (httpx.Response(401, text="secret text"), "HTTP 401"),
+    ],
+)
+def test_refused_init_is_final_and_keeps_its_cause(tmp_path, monkeypatch, answer, cause):
+    fake = InitAnswers(answer)
+    api, op, fp = world(tmp_path, monkeypatch, fake)
+    with pytest.raises(ToolError) as e:
+        execute(api, op, ACC, fp)
+    assert cause in str(e.value) and "No draft or post exists" in str(e.value)
+    got = receipt(api, op, ACC)
+    assert got["state"] == "refused"
+    assert got["failure"] == {
+        "stage": "init_refused",
+        "cause": "TikTok " + cause,
+        "publish_id": None,
+    }
+    assert execute(api, op, ACC, fp) == got  # a repeat only reads the receipt
+    assert len(fake.inits) == 1 and fake.puts == []
+    assert "secret" not in str(e.value) + json.dumps(got)
+
+
+@pytest.mark.parametrize(
+    ("answer", "cause"),
+    [
+        (httpx.ConnectError("secret text"), "TikTok transport failure"),
+        (httpx.Response(502, text="secret text"), "TikTok HTTP 502"),
+        # An error that still names a publish_id is not a clean refusal.
+        (
+            refusal("internal_error", 500, data={"publish_id": "v1"}),
+            "TikTok HTTP 500 internal_error",
+        ),
+    ],
+)
+def test_uncertain_init_stays_to_reconcile(tmp_path, monkeypatch, answer, cause):
+    api, op, fp = world(tmp_path, monkeypatch, InitAnswers(answer))
+    with pytest.raises(ToolError, match="reconcile") as e:
+        execute(api, op, ACC, fp)
+    got = receipt(api, op, ACC)
+    assert got["state"] == "reconcile"
+    assert got["failure"] == {"stage": "unknown", "cause": cause, "publish_id": None}
+    assert cause in str(e.value) and "secret" not in str(e.value)
+
+
+@pytest.mark.parametrize(
+    ("answer", "cause"),
+    [
+        (httpx.ReadTimeout("secret text"), "TikTok transport failure"),
+        (httpx.Response(416, text="secret text"), "TikTok upload HTTP 416"),
+    ],
+)
+def test_failed_transfer_keeps_the_publish_id(tmp_path, monkeypatch, answer, cause):
+    fake = TransferAnswers(answer)
+    api, op, fp = world(tmp_path, monkeypatch, fake)
+    with pytest.raises(ToolError, match="reconcile") as e:
+        execute(api, op, ACC, fp)
+    got = receipt(api, op, ACC)
+    assert got["state"] == "reconcile"
+    assert got["failure"] == {
+        "stage": "transfer_failed",
+        "cause": cause,
+        "publish_id": "v_inbox_file~v2.1",
+    }
+    assert execute(api, op, ACC, fp) == got
+    assert len(fake.puts) == 1
+    text = str(e.value) + json.dumps(got)
+    assert "secret" not in text and "upload_token" not in text
+
+
+def test_publish_id_is_kept_even_when_the_process_dies_in_the_transfer(tmp_path, monkeypatch):
+    class Killed(BaseException):
+        pass
+
+    class Dies(Fake):
+        def __call__(self, req):
+            if req.method == "PUT":
+                raise Killed
+            return super().__call__(req)
+
+    api, op, fp = world(tmp_path, monkeypatch, Dies())
+    with pytest.raises(Killed):
+        execute(api, op, ACC, fp)
+    got = receipt(api, op, ACC)
+    assert got["state"] == "reconcile"
+    assert got["failure"] == {"stage": "unknown", "cause": None, "publish_id": "v_inbox_file~v2.1"}
+
+
+def test_unexpected_error_keeps_only_its_type(tmp_path, monkeypatch):
+    api, op, fp = world(tmp_path, monkeypatch, InitAnswers(RuntimeError("secret text")))
+    with pytest.raises(ToolError) as e:
+        execute(api, op, ACC, fp)
+    got = receipt(api, op, ACC)
+    assert (got["state"], got["failure"]["cause"]) == ("reconcile", "Unexpected RuntimeError")
+    assert "secret" not in str(e.value)
+
+
+def test_refused_init_does_not_use_up_the_draft_limit(tmp_path, monkeypatch):
+    monkeypatch.setenv("TT_LIMIT_DRAFTS", "1")
+    api, op, fp = world(tmp_path, monkeypatch, InitAnswers(refusal("rate_limit_exceeded", 429)))
+    with pytest.raises(ToolError, match="rate_limit_exceeded"):
+        execute(api, op, ACC, fp)
+    api, op, fp = world(tmp_path, monkeypatch, Fake())
+    assert execute(api, op, ACC, fp)["state"] == "complete"
+
+
+def test_ledger_of_an_earlier_version_keeps_working(tmp_path, monkeypatch):
+    with sqlite3.connect(tmp_path / "ledger.sqlite") as db:
+        db.execute(
+            "CREATE TABLE operations("
+            "id TEXT PRIMARY KEY, account TEXT, hash TEXT, result TEXT, created TEXT)"
+        )
+        old = "INSERT INTO operations VALUES(?,?,?,?,?)"
+        db.execute(old, ("cut", ACC, "h", None, "2026-12-29T05:10:27+00:00"))
+        db.execute(old, ("sent", ACC, "h", '{"publish_id": "p"}', "2026-12-28T05:10:27+00:00"))
+    api, op, fp = world(tmp_path, monkeypatch, Fake())
+    assert receipt(api, "cut", ACC) == {
+        "state": "reconcile",
+        "fingerprint": "h",
+        "result": None,
+        "failure": {"stage": "unknown", "cause": None, "publish_id": None},
+    }
+    assert receipt(api, "sent", ACC)["state"] == "complete"
+    assert execute(api, op, ACC, fp)["state"] == "complete"
+    with sqlite3.connect(tmp_path / "ledger.sqlite") as db:
+        # The earlier version inserts five values by position: rolling back must stay possible.
+        db.execute(old, ("rolled-back", ACC, "h", None, "2026-12-30T00:00:00+00:00"))
